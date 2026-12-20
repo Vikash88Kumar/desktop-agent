@@ -55,13 +55,44 @@ async def ensure_app_open(
     return False
 
 
+def _scale_point(
+    rx: int, ry: int, orig_w: int, orig_h: int, img_w: int, img_h: int
+) -> tuple[int, int]:
+    if orig_w > 0 and img_w > 0 and orig_h > 0 and img_h > 0:
+        return int(round(rx * (orig_w / img_w))), int(round(ry * (orig_h / img_h)))
+    return rx, ry
+
+
+async def _run_visual_action(
+    label: str,
+    mode: str,
+    fn,
+    args: tuple,
+    min_diff: float,
+    delay: float = 0.25,
+) -> tuple[bool, str]:
+    if mode == "dry-run":
+        print(f"[DRY-RUN] Would run {label}", flush=True)
+        return True, f"{label} -> ok"
+
+    result = await asyncio.to_thread(fn, *args)
+    if result is False:
+        return False, f"{label} -> failed"
+
+    await asyncio.sleep(delay)
+    diff = await asyncio.to_thread(measure_screen_diff)
+    ok = diff >= min_diff
+    status = "ok" if ok else f"no_change (diff={diff:.2f})"
+    return ok, f"{label} -> {status}"
+
+
 async def execute_goal(
     goal: str,
     app: str | None = None,
     mode: str = DEFAULT_MODE,
     provider: str = DEFAULT_PROVIDER,
     model: str | None = None,
-    max_turns: int = 3,
+    max_turns: int = 5,
     writer: asyncio.StreamWriter | None = None,
 ) -> dict:
     async def send_event(payload: dict):
@@ -112,7 +143,12 @@ async def execute_goal(
 
                 elements_by_id = {el["id"]: el for el in elements}
                 serializable = [
-                    {"id": el["id"], "role": el["role"], "name": el["name"]}
+                    {
+                        "id": el["id"],
+                        "role": el["role"],
+                        "name": el["name"],
+                        "bbox": el.get("bbox", (0, 0, 0, 0)),
+                    }
                     for el in elements
                 ]
 
@@ -129,6 +165,7 @@ async def execute_goal(
                 payload = {
                     "type": "observe",
                     "goal": goal,
+                    "active_app": app or "",
                     "provider": provider,
                     "model": model,
                     "elements": serializable,
@@ -158,7 +195,28 @@ async def execute_goal(
                         return {"ok": False, "error": "aborted"}
 
                     msg = json.loads(raw)
-                    if msg.get("type") == "done":
+                    mtype = msg.get("type")
+
+                    if mtype == "error":
+                        await send_event({"event": "error", "error": msg.get("error", "brain_error")})
+                        return {"ok": False, "error": msg.get("error", "brain_error")}
+
+                    if mtype == "plan":
+                        await send_event({"event": "plan", "steps": msg.get("steps", [])})
+                        continue
+
+                    if mtype == "step_done":
+                        await send_event(
+                            {
+                                "event": "step_done",
+                                "next_step": msg.get("next_step"),
+                                "step_index": msg.get("step_index"),
+                                "total_steps": msg.get("total_steps"),
+                            }
+                        )
+                        break
+
+                    if mtype == "done":
                         if not history and turn < max_turns:
                             last_action_failed = True
                             entry = "no_action_emitted -> retry with a concrete command"
@@ -169,7 +227,7 @@ async def execute_goal(
                         finished = True
                         break
 
-                    if msg.get("type") == "action":
+                    if mtype == "action":
                         cmd = msg["cmd"]
                         if msg.get("needs_approval"):
                             await send_event(
@@ -185,7 +243,8 @@ async def execute_goal(
                             await asyncio.sleep(0.12)
                         actions_in_turn += 1
 
-                        if cmd["action"] == "wait":
+                        action = cmd["action"]
+                        if action == "wait":
                             ms = cmd["ms"]
                             if mode == "dry-run":
                                 print(f"[DRY-RUN] Would wait {ms}ms", flush=True)
@@ -196,151 +255,30 @@ async def execute_goal(
                             await send_event({"event": "action", "entry": entry})
                             continue
 
-                        if cmd["action"] == "click":
-                            raw_x, raw_y = cmd["x"], cmd["y"]
-                            if orig_w > 0 and img_w > 0 and orig_h > 0 and img_h > 0:
-                                real_x = int(round(raw_x * (orig_w / img_w)))
-                                real_y = int(round(raw_y * (orig_h / img_h)))
-                            else:
-                                real_x, real_y = raw_x, raw_y
-
-                            if mode == "dry-run":
-                                print(
-                                    f"[DRY-RUN] Would click ({real_x}, {real_y}) [from {raw_x},{raw_y}]",
-                                    flush=True,
+                        if action in ("click", "hotkey", "scroll", "type_raw", "drag"):
+                            if action == "click":
+                                rx, ry = _scale_point(cmd["x"], cmd["y"], orig_w, orig_h, img_w, img_h)
+                                ok, entry = await _run_visual_action(
+                                    f"click ({rx}, {ry})", mode, driver.click, (rx, ry), 0.15
                                 )
-                                ok = True
-                                entry = f"click ({real_x}, {real_y}) -> ok"
-                            else:
-                                await asyncio.to_thread(driver.click, real_x, real_y)
-                                await asyncio.sleep(0.25)
-                                diff = await asyncio.to_thread(measure_screen_diff)
-                                ok = diff >= 1.0
-                                status = "ok" if ok else f"no_change (diff={diff:.2f})"
-                                entry = f"click ({real_x}, {real_y}) -> {status}"
-
-                            last_action_failed = not ok
-                            history.append(entry)
-                            await send_event({"event": "action", "entry": entry})
-                            if last_action_failed:
-                                await send_event(
-                                    {
-                                        "event": "chain_aborted",
-                                        "reason": f"Stopping chain after failed step: {entry}",
-                                    }
+                            elif action == "hotkey":
+                                ok, entry = await _run_visual_action(
+                                    f"hotkey {cmd['combo']!r}", mode, driver.hotkey, (cmd["combo"],), 0.5
                                 )
-                                break
-                            continue
-
-                        if cmd["action"] == "hotkey":
-                            if mode == "dry-run":
-                                print(
-                                    f"[DRY-RUN] Would press hotkey {cmd['combo']!r}",
-                                    flush=True,
+                            elif action == "scroll":
+                                ok, entry = await _run_visual_action(
+                                    f"scroll {cmd['dy']}", mode, driver.scroll, (cmd["dy"],), 0.5
                                 )
-                                ok = True
-                                entry = f"hotkey {cmd['combo']!r} -> ok"
-                            else:
-                                pressed = await asyncio.to_thread(driver.hotkey, cmd["combo"])
-                                if pressed:
-                                    await asyncio.sleep(0.25)
-                                    diff = await asyncio.to_thread(measure_screen_diff)
-                                    ok = diff >= 0.5
-                                    status = "ok" if ok else f"no_change (diff={diff:.2f})"
-                                else:
-                                    ok = False
-                                    status = "failed"
-                                entry = f"hotkey {cmd['combo']!r} -> {status}"
-
-                            last_action_failed = not ok
-                            history.append(entry)
-                            await send_event({"event": "action", "entry": entry})
-                            if last_action_failed:
-                                await send_event(
-                                    {
-                                        "event": "chain_aborted",
-                                        "reason": f"Stopping chain after failed step: {entry}",
-                                    }
+                            elif action == "type_raw":
+                                ok, entry = await _run_visual_action(
+                                    f"type_raw {cmd['text']!r}", mode, driver.type_text, (cmd["text"],), 0.2, delay=0.2
                                 )
-                                break
-                            continue
-
-                        if cmd["action"] == "scroll":
-                            if mode == "dry-run":
-                                print(f"[DRY-RUN] Would scroll dy={cmd['dy']}", flush=True)
-                                ok = True
-                                entry = f"scroll {cmd['dy']} -> ok"
                             else:
-                                await asyncio.to_thread(driver.scroll, cmd["dy"])
-                                await asyncio.sleep(0.25)
-                                diff = await asyncio.to_thread(measure_screen_diff)
-                                ok = diff >= 0.5
-                                status = "ok" if ok else f"no_change (diff={diff:.2f})"
-                                entry = f"scroll {cmd['dy']} -> {status}"
-
-                            last_action_failed = not ok
-                            history.append(entry)
-                            await send_event({"event": "action", "entry": entry})
-                            if last_action_failed:
-                                await send_event(
-                                    {
-                                        "event": "chain_aborted",
-                                        "reason": f"Stopping chain after failed step: {entry}",
-                                    }
+                                sx, sy = _scale_point(cmd["x1"], cmd["y1"], orig_w, orig_h, img_w, img_h)
+                                ex, ey = _scale_point(cmd["x2"], cmd["y2"], orig_w, orig_h, img_w, img_h)
+                                ok, entry = await _run_visual_action(
+                                    f"drag ({sx}, {sy}) -> ({ex}, {ey})", mode, driver.drag, (sx, sy, ex, ey), 0.5
                                 )
-                                break
-                            continue
-
-                        if cmd["action"] == "type_raw":
-                            if mode == "dry-run":
-                                print(f"[DRY-RUN] Would type_raw {cmd['text']!r}", flush=True)
-                                ok = True
-                                entry = f"type_raw {cmd['text']!r} -> ok"
-                            else:
-                                await asyncio.to_thread(driver.type_text, cmd["text"])
-                                await asyncio.sleep(0.2)
-                                diff = await asyncio.to_thread(measure_screen_diff)
-                                ok = diff >= 0.2
-                                status = "ok" if ok else f"no_change (diff={diff:.2f})"
-                                entry = f"type_raw {cmd['text']!r} -> {status}"
-
-                            last_action_failed = not ok
-                            history.append(entry)
-                            await send_event({"event": "action", "entry": entry})
-                            if last_action_failed:
-                                await send_event(
-                                    {
-                                        "event": "chain_aborted",
-                                        "reason": f"Stopping chain after failed step: {entry}",
-                                    }
-                                )
-                                break
-                            continue
-
-                        if cmd["action"] == "drag":
-                            rx1, ry1, rx2, ry2 = cmd["x1"], cmd["y1"], cmd["x2"], cmd["y2"]
-                            if orig_w > 0 and img_w > 0 and orig_h > 0 and img_h > 0:
-                                sx = int(round(rx1 * (orig_w / img_w)))
-                                sy = int(round(ry1 * (orig_h / img_h)))
-                                ex = int(round(rx2 * (orig_w / img_w)))
-                                ey = int(round(ry2 * (orig_h / img_h)))
-                            else:
-                                sx, sy, ex, ey = rx1, ry1, rx2, ry2
-
-                            if mode == "dry-run":
-                                print(
-                                    f"[DRY-RUN] Would drag ({sx}, {sy}) -> ({ex}, {ey})",
-                                    flush=True,
-                                )
-                                ok = True
-                                entry = f"drag ({sx}, {sy}) -> ({ex}, {ey}) -> ok"
-                            else:
-                                await asyncio.to_thread(driver.drag, sx, sy, ex, ey)
-                                await asyncio.sleep(0.25)
-                                diff = await asyncio.to_thread(measure_screen_diff)
-                                ok = diff >= 0.5
-                                status = "ok" if ok else f"no_change (diff={diff:.2f})"
-                                entry = f"drag ({sx}, {sy}) -> ({ex}, {ey}) -> {status}"
 
                             last_action_failed = not ok
                             history.append(entry)
@@ -358,7 +296,7 @@ async def execute_goal(
                         el = elements_by_id.get(cmd["id"])
                         if not el:
                             last_action_failed = True
-                            entry = f"{cmd['action']} #{cmd['id']} -> missing_element"
+                            entry = f"{action} #{cmd['id']} -> missing_element"
                             history.append(entry)
                             await send_event(
                                 {
@@ -368,59 +306,43 @@ async def execute_goal(
                             )
                             break
 
-                        if cmd["action"] == "press":
+                        if action == "press":
                             ok = await asyncio.to_thread(execute_press, el, mode)
                             if not ok and mode in ("background", "drive"):
                                 x, y, w, h = el.get("bbox", (0, 0, 0, 0))
                                 if w > 0 and h > 0:
-                                    await send_event(
-                                        {"event": "escalate_drive", "id": cmd["id"]}
-                                    )
-                                    await asyncio.to_thread(
-                                        driver.click, x + w // 2, y + h // 2
-                                    )
-                                    ok = True
+                                    await send_event({"event": "escalate_drive", "id": cmd["id"]})
+                                    await asyncio.to_thread(driver.click, x + w // 2, y + h // 2)
+                                    await asyncio.sleep(0.25)
+                                    ok = (await asyncio.to_thread(measure_screen_diff)) >= 0.5
                             entry = f"press #{cmd['id']} '{el['name']}' -> {'ok' if ok else 'failed'}"
-                        elif cmd["action"] == "type":
-                            if mode == "drive":
-                                name_lower = el.get("name", "").lower()
-                                if "address" in name_lower or "location" in name_lower:
-                                    await asyncio.to_thread(driver.hotkey, "ctrl+l")
+                        elif action == "type":
+                            name_lower = el.get("name", "").lower()
+                            if "address" in name_lower or "location" in name_lower:
+                                await asyncio.to_thread(driver.hotkey, "ctrl+l")
+                                await asyncio.sleep(0.1)
+                                await asyncio.to_thread(driver.type_text, cmd["text"])
+                                ok = True
+                            elif mode == "drive":
+                                x, y, w, h = el.get("bbox", (0, 0, 0, 0))
+                                if w > 0 and h > 0:
+                                    await asyncio.to_thread(driver.click, x + w // 2, y + h // 2)
                                     await asyncio.sleep(0.1)
+                                    await asyncio.to_thread(driver.hotkey, "ctrl+a")
                                     await asyncio.to_thread(driver.type_text, cmd["text"])
                                     ok = True
                                 else:
-                                    x, y, w, h = el.get("bbox", (0, 0, 0, 0))
-                                    if w > 0 and h > 0:
-                                        await asyncio.to_thread(
-                                            driver.click, x + w // 2, y + h // 2
-                                        )
-                                        await asyncio.sleep(0.1)
-                                        await asyncio.to_thread(driver.hotkey, "ctrl+a")
-                                        await asyncio.to_thread(
-                                            driver.type_text, cmd["text"]
-                                        )
-                                        ok = True
-                                    else:
-                                        ok = await asyncio.to_thread(
-                                            execute_type, el, cmd["text"], mode
-                                        )
+                                    ok = await asyncio.to_thread(execute_type, el, cmd["text"], mode)
                             else:
-                                ok = await asyncio.to_thread(
-                                    execute_type, el, cmd["text"], mode
-                                )
+                                ok = await asyncio.to_thread(execute_type, el, cmd["text"], mode)
                                 if not ok and mode == "background":
                                     x, y, w, h = el.get("bbox", (0, 0, 0, 0))
                                     if w > 0 and h > 0:
-                                        await send_event(
-                                            {"event": "escalate_drive", "id": cmd["id"]}
-                                        )
-                                        await asyncio.to_thread(
-                                            driver.click, x + w // 2, y + h // 2
-                                        )
-                                        await asyncio.to_thread(
-                                            driver.type_text, cmd["text"]
-                                        )
+                                        await send_event({"event": "escalate_drive", "id": cmd["id"]})
+                                        await asyncio.to_thread(driver.click, x + w // 2, y + h // 2)
+                                        await asyncio.sleep(0.1)
+                                        await asyncio.to_thread(driver.hotkey, "ctrl+a")
+                                        await asyncio.to_thread(driver.type_text, cmd["text"])
                                         ok = True
                             entry = f"type #{cmd['id']} {cmd['text']!r} -> {'ok' if ok else 'failed'}"
                         else:
@@ -485,33 +407,22 @@ async def handle_conn(reader: asyncio.StreamReader, writer: asyncio.StreamWriter
             PAUSE_EVENT.clear()
             driver.release_all_keys()
             _state["status"] = "aborted"
-            writer.write(
-                (json.dumps({"ok": True, "status": "aborted"}) + "\n").encode("utf-8")
-            )
+            writer.write((json.dumps({"ok": True, "status": "aborted"}) + "\n").encode("utf-8"))
             await writer.drain()
             return
 
         if _run_lock.locked():
-            writer.write(
-                (json.dumps({"ok": False, "error": "busy", **_state}) + "\n").encode(
-                    "utf-8"
-                )
-            )
+            writer.write((json.dumps({"ok": False, "error": "busy", **_state}) + "\n").encode("utf-8"))
             await writer.drain()
             return
 
         async with _run_lock:
             if cmd == "voice":
                 _state["status"] = "listening"
-                transcript = await asyncio.to_thread(capture_voice_command)
+                transcript = await asyncio.to_thread(capture_voice_command, True)
                 if not transcript:
                     _state["status"] = "idle"
-                    writer.write(
-                        (
-                            json.dumps({"ok": False, "error": "empty_transcript"})
-                            + "\n"
-                        ).encode("utf-8")
-                    )
+                    writer.write((json.dumps({"ok": False, "error": "empty_transcript"}) + "\n").encode("utf-8"))
                     await writer.drain()
                     return
                 result = await execute_goal(
@@ -520,7 +431,7 @@ async def handle_conn(reader: asyncio.StreamReader, writer: asyncio.StreamWriter
                     mode=req.get("mode", DEFAULT_MODE),
                     provider=req.get("provider", DEFAULT_PROVIDER),
                     model=req.get("model"),
-                    max_turns=int(req.get("max_turns", 3)),
+                    max_turns=int(req.get("max_turns", 5)),
                     writer=writer,
                 )
             elif cmd == "run":
@@ -530,15 +441,13 @@ async def handle_conn(reader: asyncio.StreamReader, writer: asyncio.StreamWriter
                     mode=req.get("mode", DEFAULT_MODE),
                     provider=req.get("provider", DEFAULT_PROVIDER),
                     model=req.get("model"),
-                    max_turns=int(req.get("max_turns", 3)),
+                    max_turns=int(req.get("max_turns", 5)),
                     writer=writer,
                 )
             else:
                 result = {"ok": False, "error": f"unknown_cmd: {cmd}"}
 
-            writer.write(
-                (json.dumps({"event": "result", **result}) + "\n").encode("utf-8")
-            )
+            writer.write((json.dumps({"event": "result", **result}) + "\n").encode("utf-8"))
             await writer.drain()
     except Exception as exc:
         print(f"[DAEMON CONN ERROR] {exc}", flush=True)

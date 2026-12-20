@@ -13,15 +13,21 @@ RISKY_RE = re.compile(
     re.IGNORECASE,
 )
 
+RISKY_HOTKEYS = {"alt+f4", "ctrl+q", "ctrl+w", "super+l", "ctrl+alt+del"}
+
 CLICK_RE = re.compile(r"^click\s+(\d{1,5})\s+(\d{1,5})$", re.IGNORECASE)
-HOTKEY_RE = re.compile(r"^hotkey\s+([a-z0-9_+]+)$", re.IGNORECASE)
+HOTKEY_RE = re.compile(r"^hotkey\s+([a-z0-9_+/]+)$", re.IGNORECASE)
 SCROLL_RE = re.compile(r"^scroll\s+(-?\d{1,3})$", re.IGNORECASE)
 TYPE_RAW_RE = re.compile(r'^type_raw\s+"(.*)"$', re.IGNORECASE)
-DRAG_RE = re.compile(r"^drag\s+(\d{1,5})\s+(\d{1,5})\s+(\d{1,5})\s+(\d{1,5})$", re.IGNORECASE)
+DRAG_RE = re.compile(
+    r"^drag\s+(\d{1,5})\s+(\d{1,5})\s+(\d{1,5})\s+(\d{1,5})$", re.IGNORECASE
+)
 WAIT_RE = re.compile(r"^wait\s+(\d{1,5})$", re.IGNORECASE)
 
+
 def parse_command(raw_line: str):
-    line = raw_line.strip().lstrip("-* ").strip("`").strip()
+    line = raw_line.strip()
+    line = re.sub(r"^\s*(?:[-*]|\d+[.)])\s+", "", line).strip("`").strip()
 
     m = WAIT_RE.match(line)
     if m:
@@ -65,23 +71,44 @@ def parse_command(raw_line: str):
     return {"action": "done"}
 
 
-def evaluate_risk(cmd: dict, elements_by_id: dict):
-    if cmd["action"] in ("done", "click", "drag", "scroll", "type_raw","wait"):
-        return "ok", ""
-    if cmd["action"] == "hotkey":
-        risky_combos = {"alt+f4", "ctrl+q", "ctrl+w", "super+l", "ctrl+alt+del"}
-        if cmd["combo"] in risky_combos:
-            return "confirm", f"Potentially destructive shortcut '{cmd['combo']}'"
+def evaluate_risk(cmd: dict, elements_by_id: dict) -> tuple[str, str]:
+    action = cmd.get("action")
+    if action in ("done", "wait", "scroll", "drag"):
         return "ok", ""
 
-    el = elements_by_id.get(cmd["id"])
+    if action == "hotkey":
+        combo = cmd.get("combo", "")
+        if combo in RISKY_HOTKEYS:
+            return "confirm", f"Potentially destructive shortcut '{combo}'"
+        return "ok", ""
+
+    if action == "type_raw":
+        match = RISKY_RE.search(cmd.get("text", ""))
+        if match:
+            return "confirm", f"Matched sensitive keyword '{match.group(0)}' in type_raw"
+        return "ok", ""
+
+    if action == "click":
+        cx, cy = cmd.get("x", -1), cmd.get("y", -1)
+        for el in elements_by_id.values():
+            x, y, w, h = el.get("bbox", (0, 0, 0, 0))
+            if w > 0 and h > 0 and x <= cx <= x + w and y <= cy <= y + h:
+                match = RISKY_RE.search(el.get("name", ""))
+                if match:
+                    return (
+                        "confirm",
+                        f"Click ({cx}, {cy}) hits risky element '{el.get('name', '')}' ({match.group(0)})",
+                    )
+        return "ok", ""
+
+    el = elements_by_id.get(cmd.get("id"))
     if not el:
-        return "invalid", f"Element #{cmd['id']} is not in the current window snapshot."
+        return "invalid", f"Element #{cmd.get('id')} is not in the current window snapshot."
 
-    target_text = f"{el['name']} {cmd.get('text', '')}"
+    target_text = f"{el.get('name', '')} {cmd.get('text', '')}"
     match = RISKY_RE.search(target_text)
     if match:
-        return "confirm", f"Matched sensitive keyword '{match.group(0)}' on '{el['name']}'"
+        return "confirm", f"Matched sensitive keyword '{match.group(0)}' on '{el.get('name', '')}'"
     return "ok", ""
 
 
